@@ -4,11 +4,14 @@ It follows the documented behavior of PUT /library/sections/{id}/all: the write
 applies to every item that matches the filters, and the item id is only a filter.
 """
 
+import io
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NamedTuple
 from urllib.parse import parse_qsl, urlsplit
+
+from PIL import Image
 
 ALBUM = "9"
 MOVIE = "1"
@@ -22,16 +25,28 @@ SHOWS_SECTION = "2"
 FIRST_ADDED_AT = 1_600_000_000
 
 
+POSTER_SIZE = (1000, 1500)
+
+
+def poster():
+    data = io.BytesIO()
+    Image.new("RGB", POSTER_SIZE, "navy").save(data, format="PNG")
+    return data.getvalue()
+
+
 class Request(NamedTuple):
     method: str
     path: str
     query: dict
+    token: str
 
 
 class FakePlex:
     def __init__(self):
         self.failures = {}  # HTTP method -> status code to answer with
+        self.images = {}  # path -> bytes
         self.items = {}
+        self.redirect_to = None  # base URL of another host
         self.requests = []
         self.sections = [
             (MOVIES_SECTION, "Movies", "movie"),
@@ -67,6 +82,12 @@ class FakePlex:
             "locked": False,
             **extra,
         }
+
+    def add_poster(self, key, data=None):
+        path = f"/library/metadata/{key}/thumb/1"
+        self.items[str(key)]["thumb"] = path
+        self.images[path] = poster() if data is None else data
+        return path
 
     @property
     def writes(self):
@@ -134,15 +155,28 @@ class FakePlex:
             def _handle(self):
                 url = urlsplit(self.path)
                 query = dict(parse_qsl(url.query, keep_blank_values=True))
-                request = Request(self.command, url.path, query)
+                token = self.headers.get("X-Plex-Token")
+                request = Request(self.command, url.path, query, token)
                 plex.requests.append(request)
+                if plex.redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", plex.redirect_to + self.path)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if url.path in plex.images:
+                    self._reply(200, "image/png", plex.images[url.path])
+                    return
                 status = plex.failures.get(self.command)
                 container = {}
                 if status is None:
                     status, container = plex._answer(request)
                 body = json.dumps({"MediaContainer": container}).encode()
+                self._reply(status, "application/json", body)
+
+            def _reply(self, status, content_type, body):
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

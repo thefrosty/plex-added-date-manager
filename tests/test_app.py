@@ -53,6 +53,20 @@ def has_button(app, key):
     return any(button.key == key for button in app.button)
 
 
+def sent_to_browser(app):
+    """Return everything the page sent to the browser, as text."""
+
+    def walk(block):
+        for node in block.children.values():
+            yield str(getattr(node, "proto", ""))
+            if hasattr(node, "children"):
+                yield from walk(node)
+
+    return "\n".join(
+        text for root in app._tree.children.values() for text in walk(root)
+    )
+
+
 def apply_batch(app, prefix="movie", day=BATCH_DAY):
     app.date_input(key=f"{prefix}_batch_date").set_value(day).run()
     click(app, f"{prefix}_apply_batch")
@@ -242,3 +256,27 @@ def test_dates_are_read_only_when_changes_cannot_be_logged(
 def test_log_holds_no_token(server, app):
     app.date_input(key="movie_date_154").set_value(BATCH_DAY).run()
     assert b"test-token" not in ChangeLog().path.read_bytes()
+
+
+def test_token_never_reaches_the_browser(server, env):
+    for key in range(135, 155):
+        server.add_poster(key)
+    server.items["154"]["thumb"] = "https://images.example.com/154.jpg"
+    app = open_app()
+    sent = sent_to_browser(app)
+    assert sent.count("/media/") == 19
+    assert "https://images.example.com/154.jpg" in sent
+    assert "test-token" not in sent and server.url not in sent
+
+    downloads = sum("/thumb/" in r.path for r in server.requests)
+    app.run()
+    assert sent_to_browser(app).count("/media/") == 19
+    assert sum("/thumb/" in r.path for r in server.requests) == downloads == 19
+
+
+def test_page_works_when_posters_fail(server, env):
+    server.items["153"]["thumb"] = "/library/metadata/153/thumb/1"
+    server.items["154"]["thumb"] = "not a path"
+    app = open_app()
+    assert not app.error
+    assert "/media/" not in sent_to_browser(app)
