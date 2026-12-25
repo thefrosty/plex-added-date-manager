@@ -37,6 +37,9 @@ Desktop.ini
 # Environment variables
 .env
 
+# Change log
+/data/
+
 # Streamlit
 .streamlit
 !.streamlit/config.toml

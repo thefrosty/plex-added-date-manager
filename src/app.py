@@ -3,20 +3,30 @@
 Highlights
 - Server-side pagination (container start/size)
 - Lightweight per-page title filter
-- Selection persists with batch updates and rate limiting
+- Selection persists across pages, with batch updates and rate limiting
+- Every write is logged first, so it can resume or be undone
 - URL query params for pager navigation
 """
 
 import datetime
 from zoneinfo import ZoneInfo
 import os
+import sqlite3
 import time
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
+import requests
 import streamlit as st
 
-from plex_api import PlexAPI
+from batch_runner import BatchRunner
+from change_log import Batch, ChangeLog, Target, default_data_dir
+from plex_api import MAX_IDS_PER_WRITE, PlexAPI, item_title
 from string import Template
+
+# Session state key for the batch this page is working through, on any tab.
+ACTIVE_BATCH_KEY = "active_batch"
+
+SECONDS_PER_MINUTE = 60
 
 st.set_page_config(page_title="Plex Added Date Manager", layout="wide")
 
@@ -248,6 +258,11 @@ def _cached_fetch(
     )
 
 
+@st.cache_data(show_spinner=False, ttl=300)
+def _cached_server_id(base_url: str, token: str) -> str:
+    return PlexAPI(base_url=base_url, token=token).get_server_id()
+
+
 PAGE_SIZE_OPTIONS = (20, 50, 100)
 
 
@@ -271,6 +286,15 @@ def _to_unix(value: datetime.date, *, end_of_day: bool = False) -> int:
     clock = datetime.time.max if end_of_day else datetime.time.min
     moment = datetime.datetime.combine(value, clock, tzinfo=app_timezone())
     return int(moment.timestamp())
+
+
+def _move_to_day(added_at: Optional[int], day: datetime.date) -> int:
+    """Return day at the time of day the item already had, never in the future."""
+    if not added_at:
+        return _to_unix(day)
+    clock = datetime.datetime.fromtimestamp(int(added_at), tz=app_timezone()).time()
+    moment = datetime.datetime.combine(day, clock, tzinfo=app_timezone())
+    return min(int(moment.timestamp()), int(time.time()))
 
 
 def _twenty_years_ago(today: datetime.date) -> datetime.date:
@@ -309,7 +333,7 @@ def _library_state(prefix: str, section_id: str) -> Dict:
     return {
         f"{prefix}_page": 1,
         f"{prefix}_page_size": _default_page_size(),
-        f"{prefix}_selected": {},
+        f"{prefix}_selected": set(),
         f"{prefix}_sort": "addedAt:desc",
         f"{prefix}_year_filter": "",
         f"{prefix}_title_filter": "",
@@ -417,10 +441,291 @@ def _controls(prefix: str, *, sections: List[dict], section_type: str) -> Dict:
     }
 
 
+def _matches_title(item: dict, title_filter: str) -> bool:
+    """Match the way every row is shown, so buttons act on what is visible."""
+    text = f"{item.get('parentTitle', '')} {item.get('title', '')}"
+    return title_filter in text.lower()
+
+
+def _count_items(count: int) -> str:
+    return f"{count} item" if count == 1 else f"{count} items"
+
+
+def _describe_error(error: Exception) -> str:
+    response = getattr(error, "response", None)
+    if response is None:
+        return str(error)
+    if response.status_code in (
+        requests.codes.unauthorized,
+        requests.codes.forbidden,
+    ):
+        return f"Plex refused the token (HTTP {response.status_code})."
+    return f"Plex answered HTTP {response.status_code}."
+
+
+def _find_items(
+    plex: PlexAPI,
+    section_id: str,
+    type_id: str,
+    *,
+    page_size: int,
+    sort: str,
+    year: str,
+    matches: Callable[[dict], bool],
+) -> Set[str]:
+    """Return the ids of every matching item in the library, across all pages."""
+    found: Set[str] = set()
+    progress = st.progress(0)
+    start = 0
+    while True:
+        batch_items, total = plex.fetch_items(
+            section_id,
+            type_id,
+            start=start,
+            size=page_size,
+            sort=sort,
+            filters=({"year": year} if year else None),
+        )
+        found.update(
+            str(item["ratingKey"])
+            for item in batch_items
+            if item.get("ratingKey") and matches(item)
+        )
+        start += page_size
+        if start >= total:
+            break
+        progress.progress(min(100, int(start * 100 / max(1, total))))
+    progress.progress(100)
+    return found
+
+
+# --- Selection ---
+# The set in session state is the only record of what is selected. Row checkboxes
+# are drawn from it on every run and change it only through their callback.
+def _toggle_item(select_key: str, rating_key: str, checkbox_key: str) -> None:
+    if st.session_state[checkbox_key]:
+        st.session_state[select_key].add(rating_key)
+    else:
+        st.session_state[select_key].discard(rating_key)
+
+
+def _select_items(select_key: str, rating_keys: List[str]) -> None:
+    st.session_state[select_key].update(rating_keys)
+
+
+def _deselect_items(select_key: str, rating_keys: List[str]) -> None:
+    st.session_state[select_key].difference_update(rating_keys)
+
+
+def _drop_selection_from_other_library(prefix: str, section_id: str) -> None:
+    owner_key = f"{prefix}_selected_section"
+    if st.session_state.get(owner_key) != section_id:
+        st.session_state[f"{prefix}_selected"] = set()
+        st.session_state.pop(f"{prefix}_confirm", None)
+        st.session_state[owner_key] = section_id
+
+
+# --- Writes ---
+def _open_runner(plex: PlexAPI) -> Optional[BatchRunner]:
+    """Return a runner, or None when changes could not be logged and undone."""
+    try:
+        log = ChangeLog()
+    except (OSError, sqlite3.Error) as e:
+        st.error(
+            f"Dates are read-only because the change log in {default_data_dir()} "
+            f"cannot be written: {e}"
+        )
+        return None
+    try:
+        server_id = _cached_server_id(plex.base_url, plex.token)
+    except (requests.RequestException, ValueError) as e:
+        st.error(f"Dates are read-only until Plex can be reached: {_describe_error(e)}")
+        return None
+    return BatchRunner(plex, log, server_id)
+
+
+def _activate_batch(batch_id: int) -> None:
+    st.session_state[ACTIVE_BATCH_KEY] = batch_id
+
+
+def _deactivate_batch() -> None:
+    st.session_state.pop(ACTIVE_BATCH_KEY, None)
+
+
+def _confirm_batch(
+    runner: BatchRunner,
+    prefix: str,
+    section_id: str,
+    type_id: str,
+    label: str,
+    targets: List[Target],
+    max_per_min: int,
+) -> None:
+    if ACTIVE_BATCH_KEY in st.session_state:
+        st.warning("Another batch is still running. Try again when it finishes.")
+        return
+    _activate_batch(runner.start(section_id, type_id, label, targets, max_per_min))
+    st.session_state.pop(f"{prefix}_confirm", None)
+    st.session_state[f"{prefix}_selected"] = set()
+
+
+def _undo_batch(runner: BatchRunner, batch_id: int) -> None:
+    if ACTIVE_BATCH_KEY in st.session_state:
+        st.warning("Another batch is still running. Try again when it finishes.")
+        return
+    _activate_batch(runner.start_undo(batch_id))
+
+
+def _skip_summary(runner: BatchRunner, batch_id: int) -> str:
+    notes = runner.log.skip_notes(batch_id)
+    return "; ".join(f"{items} skipped, {note}" for note, items in notes.items())
+
+
+def _save_row_date(
+    runner: BatchRunner,
+    section_id: str,
+    type_id: str,
+    item: dict,
+    date_key: str,
+    lock_added: bool,
+) -> None:
+    title = item_title(item)
+    day = st.session_state[date_key]
+    target = Target(
+        rating_key=str(item["ratingKey"]),
+        added_at=_move_to_day(item.get("addedAt"), day),
+        locked=lock_added,
+    )
+    try:
+        batch_id = runner.start(section_id, type_id, f"{title} to {day}", [target])
+        try:
+            batch = runner.run(batch_id)
+        finally:
+            runner.log.close(batch_id)
+            _cached_fetch.clear()
+    except (requests.RequestException, sqlite3.Error, ValueError) as e:
+        st.error(f"Failed to save {title}: {_describe_error(e)}")
+        return
+    if batch.written:
+        st.toast(f"Saved {title}")
+    else:
+        st.error(f"{title} was not changed: {_skip_summary(runner, batch_id)}.")
+
+
+def _run_active_batch(runner: BatchRunner) -> None:
+    """Work through the active batch, if there is one.
+
+    Any click makes Streamlit abandon this run and start another. The batch is
+    still active then, so the next run carries on from the last logged step.
+    """
+    slot = st.empty()
+    batch_id = st.session_state.get(ACTIVE_BATCH_KEY)
+    if batch_id is None:
+        return
+    max_per_min = runner.log.get_batch(batch_id).max_per_min
+    limit = MAX_IDS_PER_WRITE
+    pause = 0.0
+    if max_per_min:
+        limit = min(limit, max(1, max_per_min // SECONDS_PER_MINUTE))
+        pause = limit * SECONDS_PER_MINUTE / max_per_min
+
+    with slot.container():
+        progress = st.progress(0, text="Updating Plex...")
+        st.button("Stop", key="active_batch_stop", on_click=_deactivate_batch)
+    try:
+        # Reading session state lets Streamlit end a run that a click replaced, so
+        # nothing more is sent after Stop.
+        while st.session_state.get(ACTIVE_BATCH_KEY) == batch_id:
+            batch = runner.step(batch_id, limit)
+            if batch.closed:
+                break
+            progress.progress(
+                batch.finished_items / batch.total,
+                text=f"Updating Plex: {batch.finished_items} of {batch.total}",
+            )
+            time.sleep(pause)
+        else:
+            return
+    except (requests.RequestException, sqlite3.Error, ValueError) as e:
+        _deactivate_batch()
+        slot.error(f"Batch #{batch_id} stopped. {_describe_error(e)}")
+        return
+    finally:
+        _cached_fetch.clear()
+    _deactivate_batch()
+    message = f"Updated {batch.written} of {_count_items(batch.total)}."
+    skipped = _skip_summary(runner, batch_id)
+    if skipped:
+        slot.warning(f"{message} {skipped}.")
+    else:
+        slot.success(message)
+
+
+def _render_unfinished_batches(runner: BatchRunner) -> None:
+    for batch in runner.unfinished():
+        if batch.id == st.session_state.get(ACTIVE_BATCH_KEY):
+            continue
+        st.warning(
+            f"Batch #{batch.id} is unfinished: {batch.written} of "
+            f"{_count_items(batch.total)} updated."
+        )
+        resume, stop, _space = st.columns([1, 1, 4])
+        with resume:
+            st.button(
+                "Resume",
+                key=f"batch_resume_{batch.id}",
+                on_click=_activate_batch,
+                args=(batch.id,),
+            )
+        with stop:
+            st.button(
+                "End it here",
+                key=f"batch_end_{batch.id}",
+                on_click=runner.log.close,
+                args=(batch.id,),
+            )
+
+
+def _describe_batch(batch: Batch) -> str:
+    created = datetime.datetime.fromtimestamp(batch.created_at, tz=app_timezone())
+    parts = [f"#{batch.id}", created.strftime("%Y-%m-%d %H:%M"), batch.label]
+    parts.append(f"{batch.written} of {batch.total} updated")
+    if batch.recorded:
+        parts.append(f"{batch.recorded} unconfirmed")
+    if batch.undone:
+        parts.append("undone")
+    return " | ".join(parts)
+
+
+def _render_recent_changes(runner: BatchRunner) -> None:
+    batches = runner.log.recent(runner.server_id)
+    if not batches:
+        return
+    with st.expander("Recent changes", expanded=False):
+        st.caption(
+            "Undo puts back the exact date, time, and lock each item had. Items "
+            "whose date changed again since are left alone."
+        )
+        for batch in batches:
+            text, action = st.columns([5, 1])
+            with text:
+                st.text(_describe_batch(batch))
+            with action:
+                st.button(
+                    "Undo",
+                    key=f"batch_undo_{batch.id}",
+                    disabled=not batch.can_undo,
+                    on_click=_undo_batch,
+                    args=(runner, batch.id),
+                )
+
+
 def _render_items(
     plex: PlexAPI,
+    runner: Optional[BatchRunner],
     items: List[dict],
     *,
+    library: str,
     type_id: str,
     select_key: str,
     key_prefix: str,
@@ -434,63 +739,54 @@ def _render_items(
 ) -> None:
     cols_widths = [0.2, 0.8]
     poster_w = 110
-    selected: Dict[str, bool] = st.session_state.setdefault(select_key, {})
+    selected: Set[str] = st.session_state[select_key]
+    items = [item for item in items if item.get("ratingKey")]
+    page_keys = [str(item["ratingKey"]) for item in items]
+
+    def _find(matches: Callable[[dict], bool]) -> Set[str]:
+        return _find_items(
+            plex,
+            section_id,
+            type_id,
+            page_size=page_size,
+            sort=sort,
+            year=year,
+            matches=lambda i: _matches_title(i, title_filter) and matches(i),
+        )
 
     # Batch controls
+    confirm_key = f"{key_prefix}_confirm"
     left, mid, right = st.columns([2, 3, 2])
     with left:
-        page_select_all = st.checkbox(
-            "Select all on page", key=f"{key_prefix}_select_all"
-        )
-        b1, b2, b3 = st.columns(3)
+        b1, b2 = st.columns(2)
         with b1:
-            if st.button("Select all results", key=f"{key_prefix}_select_all_results"):
-                progress = st.progress(0)
-                selected_count = 0
-                try:
-                    start = 0
-                    total_known = None
-                    while True:
-                        batch_items, total = plex.fetch_items(
-                            section_id,
-                            type_id,
-                            start=start,
-                            size=page_size,
-                            sort=sort,
-                            filters=({"year": year} if year else None),
-                        )
-                        total_known = total
-                        if title_filter:
-                            batch_items = [
-                                i
-                                for i in batch_items
-                                if title_filter in (i.get("title", "").lower())
-                            ]
-                        for it in batch_items:
-                            rk = str(it.get("ratingKey"))
-                            if rk:
-                                selected[rk] = True
-                                selected_count += 1
-                        start += page_size
-                        if start >= total:
-                            break
-                        progress.progress(min(100, int(start * 100 / max(1, total))))
-                finally:
-                    progress.progress(100)
-                st.success(
-                    f"Selected {selected_count} items across results (total ~{total_known})."
-                )
+            st.button(
+                "Select page",
+                key=f"{key_prefix}_select_page",
+                on_click=_select_items,
+                args=(select_key, page_keys),
+                width="stretch",
+            )
+            st.button(
+                "Clear page",
+                key=f"{key_prefix}_clear_page",
+                on_click=_deselect_items,
+                args=(select_key, page_keys),
+                width="stretch",
+            )
         with b2:
-            if st.button("Clear all", key=f"{key_prefix}_clear_all"):
+            select_results = st.button(
+                "Select results",
+                key=f"{key_prefix}_select_all_results",
+                help="Select every item that matches the filters, on all pages.",
+                width="stretch",
+            )
+            if st.button("Clear all", key=f"{key_prefix}_clear_all", width="stretch"):
                 selected.clear()
-                st.success("Cleared all selections.")
-        with b3:
-            if st.button("Clear page", key=f"{key_prefix}_clear_page"):
-                for it in items:
-                    rk = str(it.get("ratingKey"))
-                    if rk in selected:
-                        selected[rk] = False
-                st.success("Cleared selections on this page.")
+        if select_results:
+            found = _find(lambda _item: True)
+            selected.update(found)
+            st.success(f"Selected {_count_items(len(found))} matching the filters.")
     with mid:
         batch_min, batch_max, _batch_value = _added_date_bounds(_today())
         batch_date = st.date_input(
@@ -507,48 +803,6 @@ def _render_items(
             step=30,
             key=f"{key_prefix}_max_per_min",
         )
-    with right:
-        if st.button("Apply to selected", key=f"{key_prefix}_apply_batch"):
-            keys = [k for k, v in selected.items() if v]
-            if not keys:
-                st.warning("No items selected.")
-            else:
-                new_unix = _to_unix(batch_date)
-                total_sel = len(keys)
-                progress = st.progress(0)
-                successes = 0
-                per_item_sleep = (
-                    (60.0 / max_per_min) if max_per_min and max_per_min > 0 else 0.0
-                )
-                for idx, rating_key in enumerate(keys, start=1):
-                    last_err = None
-                    attempts = 0
-                    while attempts < 4:
-                        try:
-                            plex.update_added_date(
-                                section_id,
-                                rating_key,
-                                type_id,
-                                new_unix,
-                                lock=lock_added,
-                            )
-                            successes += 1
-                            last_err = None
-                            break
-                        except Exception as e:  # noqa: BLE001
-                            attempts += 1
-                            last_err = e
-                            time.sleep(min(8, 0.5 * (2 ** (attempts - 1))))
-                    if last_err is not None:
-                        st.error(f"Failed updating id={rating_key}: {last_err}")
-                    progress.progress(int(idx * 100 / total_sel))
-                    if per_item_sleep:
-                        time.sleep(per_item_sleep)
-                st.success(f"Updated {successes}/{total_sel} items.")
-
-    # Selection summary
-    total_selected = sum(1 for v in selected.values() if v)
-    st.caption(f"Selected: {total_selected}")
 
     # Date range selection (advanced)
     with st.expander("Select by Added date range", expanded=False):
@@ -599,74 +853,88 @@ def _render_items(
             )
         act1, act2 = st.columns(2)
 
-        def _select_range(select: bool):
+        def _find_range() -> Set[str]:
             start_ts = _to_unix(range_from)
             end_ts = _to_unix(range_to, end_of_day=True)
-            progress = st.progress(0)
-            touched = 0
-            try:
-                start = 0
-                while True:
-                    batch_items, total = plex.fetch_items(
-                        section_id,
-                        type_id,
-                        start=start,
-                        size=page_size,
-                        sort=sort,
-                        filters=({"year": year} if year else None),
-                    )
-                    if title_filter:
-                        batch_items = [
-                            i
-                            for i in batch_items
-                            if title_filter in (i.get("title", "").lower())
-                        ]
-                    for it in batch_items:
-                        at = int(it.get("addedAt", 0) or 0)
-                        if start_ts <= at <= end_ts:
-                            rk = str(it.get("ratingKey"))
-                            if rk:
-                                selected[rk] = select
-                                touched += 1
-                    start += page_size
-                    if start >= total:
-                        break
-                    progress.progress(min(100, int(start * 100 / max(1, total))))
-            finally:
-                progress.progress(100)
-            st.success(
-                ("Selected" if select else "Deselected") + f" {touched} items in range."
-            )
+            return _find(lambda i: start_ts <= int(i.get("addedAt") or 0) <= end_ts)
 
         with act1:
             if st.button("Select range", key=f"{key_prefix}_select_range"):
-                _select_range(True)
+                found = _find_range()
+                selected.update(found)
+                st.success(f"Selected {_count_items(len(found))} in range.")
         with act2:
             if st.button("Deselect range", key=f"{key_prefix}_deselect_range"):
-                _select_range(False)
+                found = _find_range()
+                selected.difference_update(found)
+                st.success(f"Deselected {_count_items(len(found))} in range.")
+
+    # Drawn last so the count includes everything the buttons above selected.
+    with right:
+        st.caption(f"Selected: {len(selected)}")
+        if st.button(
+            "Apply to selected",
+            key=f"{key_prefix}_apply_batch",
+            disabled=runner is None,
+        ):
+            if selected:
+                st.session_state[confirm_key] = True
+            else:
+                st.warning("No items selected.")
+        if runner and selected and st.session_state.get(confirm_key):
+            lock_text = "lock" if lock_added else "unlock"
+            st.warning(
+                f"Set {_count_items(len(selected))} in {library} to {batch_date} "
+                f"and {lock_text} the date?"
+            )
+            new_unix = _to_unix(batch_date)
+            # The arguments are fixed when the button is drawn, so confirming
+            # applies what the message says.
+            st.button(
+                f"Update {_count_items(len(selected))}",
+                key=f"{key_prefix}_confirm_yes",
+                type="primary",
+                on_click=_confirm_batch,
+                args=(
+                    runner,
+                    key_prefix,
+                    section_id,
+                    type_id,
+                    f"{library} to {batch_date}",
+                    [Target(k, new_unix, lock_added) for k in sorted(selected)],
+                    int(max_per_min),
+                ),
+            )
+            st.button(
+                "Cancel",
+                key=f"{key_prefix}_confirm_no",
+                on_click=st.session_state.pop,
+                args=(confirm_key, None),
+            )
 
     # Render list
     for item in items:
-        rating_key = str(item.get("ratingKey"))
+        rating_key = str(item["ratingKey"])
         cols = st.columns(cols_widths)
         with cols[0]:
-            checked = page_select_all or selected.get(rating_key, False)
-            sel = st.checkbox(
-                "Select", key=f"{key_prefix}_sel_{rating_key}", value=checked
+            checkbox_key = f"{key_prefix}_sel_{rating_key}"
+            st.session_state[checkbox_key] = rating_key in selected
+            st.checkbox(
+                "Select",
+                key=checkbox_key,
+                on_change=_toggle_item,
+                args=(select_key, rating_key, checkbox_key),
             )
-            selected[rating_key] = sel
             if show_images:
                 thumb = item.get("thumb")
                 url = plex.thumb_url(thumb)
                 if url:
                     st.image(url, width=poster_w)
         with cols[1]:
-            title = item.get("title", "Unknown")
-            artist = item.get("parentTitle")
-            year = item.get("year")
+            item_year = item.get("year")
             rel = item.get("originallyAvailableAt") or "-"
-            name = f"{artist} — {title}" if artist else title
-            display = f"{name} ({year})" if year else name
+            name = item_title(item)
+            display = f"{name} ({item_year})" if item_year else name
             st.markdown(
                 f"<div class='title-row'><h3>{display}</h3></div>",
                 unsafe_allow_html=True,
@@ -681,38 +949,18 @@ def _render_items(
             else:
                 added_dt = datetime.datetime.now(app_timezone())
 
+            # Always show the date Plex holds, not one left over from an edit.
             date_key = f"{key_prefix}_date_{rating_key}"
-
-            def _on_change_inline(rk=rating_key, date_key=date_key, title=title):
-                try:
-                    d = st.session_state[date_key]
-                    new_unix = _to_unix(d)
-                    plex.update_added_date(
-                        section_id, rk, type_id, new_unix, lock=lock_added
-                    )
-                    # Keep this a statement. A parenthesized expression here is
-                    # rewritten by Streamlit magic and fails to parse.
-                    if hasattr(st, "toast"):
-                        st.toast(f"Saved {title}")
-                    else:
-                        st.success(f"Saved {title}")
-                except Exception as e:  # noqa: BLE001
-                    st.error(f"Failed to save {title}: {e}")
-
-            current_date = added_dt.date()
-            stored = st.session_state.get(date_key)
-            if isinstance(stored, datetime.datetime):
-                stored = stored.date()
-            if isinstance(stored, datetime.date):
-                current_date = stored
-            minimum, maximum, chosen = _added_date_bounds(current_date)
-            date_kwargs = {"min_value": minimum, "max_value": maximum}
-            if date_key in st.session_state:
-                st.session_state[date_key] = chosen
-            else:
-                date_kwargs["value"] = chosen
+            minimum, maximum, chosen = _added_date_bounds(added_dt.date())
+            st.session_state[date_key] = chosen
             st.date_input(
-                "Added", key=date_key, on_change=_on_change_inline, **date_kwargs
+                "Added",
+                key=date_key,
+                min_value=minimum,
+                max_value=maximum,
+                disabled=runner is None,
+                on_change=_save_row_date,
+                args=(runner, section_id, type_id, item, date_key, lock_added),
             )
 
             if added_at:
@@ -732,6 +980,10 @@ def _render_items(
                 """,
                 unsafe_allow_html=True,
             )
+
+
+def _library_title(sections: List[dict], section_id: str) -> Optional[str]:
+    return next((s["title"] for s in sections if s["key"] == section_id), None)
 
 
 def main() -> None:
@@ -771,6 +1023,11 @@ def main() -> None:
     if not plex.base_url or not plex.token:
         st.error("Missing PLEX_BASE_URL or PLEX_TOKEN in environment (.env).")
         st.stop()
+
+    runner = _open_runner(plex)
+    if runner:
+        _run_active_batch(runner)
+        _render_unfinished_batches(runner)
 
     try:
         sections = plex.get_sections()
@@ -813,11 +1070,14 @@ def main() -> None:
     )
     if selected not in libraries:
         selected = "Movies"
-    _render_library_tab(plex, sections, label=selected, **libraries[selected])
+    _render_library_tab(plex, runner, sections, label=selected, **libraries[selected])
+    if runner:
+        _render_recent_changes(runner)
 
 
 def _render_library_tab(
     plex: PlexAPI,
+    runner: Optional[BatchRunner],
     sections: List[dict],
     *,
     prefix: str,
@@ -832,6 +1092,7 @@ def _render_library_tab(
     if not section_id:
         st.info(empty_message)
         return
+    _drop_selection_from_other_library(prefix, section_id)
 
     start = (int(cfg["page"]) - 1) * int(cfg["page_size"])
     try:
@@ -851,12 +1112,7 @@ def _render_library_tab(
 
     title_filter = (cfg["title"] or "").strip().lower()
     if title_filter:
-        items = [
-            i
-            for i in items
-            if title_filter
-            in f"{i.get('parentTitle', '')} {i.get('title', '')}".lower()
-        ]
+        items = [i for i in items if _matches_title(i, title_filter)]
 
     total_pages = max(1, (total + int(cfg["page_size"]) - 1) // int(cfg["page_size"]))
     page_key = f"{prefix}_page"
@@ -867,7 +1123,9 @@ def _render_library_tab(
     if items:
         _render_items(
             plex,
+            runner,
             items,
+            library=_library_title(sections, section_id) or label,
             type_id=type_id,
             select_key=f"{prefix}_selected",
             key_prefix=prefix,

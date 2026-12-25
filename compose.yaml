@@ -8,5 +8,9 @@ services:
     env_file: .env
     volumes:
       - ./src:/app/src
+      - data:/app/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+volumes:
+  data:

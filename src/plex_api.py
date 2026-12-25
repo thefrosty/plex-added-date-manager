@@ -1,5 +1,6 @@
 import os
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import requests
 from requests import Session
@@ -8,6 +9,39 @@ from urllib3.util.retry import Retry
 from dotenv import load_dotenv
 
 load_dotenv()
+
+ADDED_AT_FIELD = "addedAt"
+MAX_IDS_PER_WRITE = 50
+MAX_RETRIES = 3
+
+
+@dataclass(frozen=True)
+class AddedDate:
+    """What Plex currently stores for one item's added date."""
+
+    title: str
+    added_at: Optional[int]
+    locked: bool
+    section_id: Optional[str]
+
+
+def require_id(value: object, name: str) -> str:
+    """Return value as a numeric id, or raise ValueError.
+
+    Plex edits every item that matches the filters on a write, and the item id is
+    one of those filters. A blank or malformed id must never reach it.
+    """
+    text = str(value).strip()
+    if not (text.isascii() and text.isdigit()):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    return text
+
+
+def item_title(item: dict) -> str:
+    """Return the title shown for an item, with the artist in front of an album."""
+    title = item.get("title") or "Unknown"
+    artist = item.get("parentTitle")
+    return f"{artist} — {title}" if artist else title
 
 
 class PlexAPI:
@@ -32,13 +66,11 @@ class PlexAPI:
 
             # Optional: Suppress insecure request warnings if verify=False
             import urllib3
+
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
         retry = Retry(
-            total=5,
-            connect=5,
-            read=5,
-            status=5,
+            total=MAX_RETRIES,
             backoff_factor=0.5,
             status_forcelist=[429, 500, 502, 503, 504],
             allowed_methods={"GET", "PUT"},
@@ -70,6 +102,7 @@ class PlexAPI:
 
         Returns (items, total_size).
         """
+        section_id = require_id(section_id, "Section ID")
         url = f"{self.base_url}/library/sections/{section_id}/all"
         params: Dict[str, str] = {
             "type": str(type_id),
@@ -105,29 +138,85 @@ class PlexAPI:
         items, _total = self.fetch_items(section_id, "2", start=0, size=100)
         return items
 
+    def get_added_dates(self, item_ids: Iterable[str]) -> Dict[str, AddedDate]:
+        """Return the stored added date and lock for each item Plex still has."""
+        ids = [require_id(item_id, "Item ID") for item_id in item_ids]
+        if not ids:
+            return {}
+        response = self.session.get(
+            f"{self.base_url}/library/metadata/{','.join(ids)}",
+            headers=self._get_headers(),
+            params={
+                "X-Plex-Container-Start": "0",
+                "X-Plex-Container-Size": str(len(ids)),
+            },
+            timeout=30,
+        )
+        if response.status_code == requests.codes.not_found:
+            if len(ids) == 1:
+                return {}
+            # One missing item must not hide the others.
+            return {
+                key: value
+                for item_id in ids
+                for key, value in self.get_added_dates([item_id]).items()
+            }
+        response.raise_for_status()
+        container = response.json().get("MediaContainer", {})
+        found: Dict[str, AddedDate] = {}
+        for item in container.get("Metadata", []) or []:
+            section_id = item.get("librarySectionID", container.get("librarySectionID"))
+            added_at = item.get(ADDED_AT_FIELD)
+            found[str(item.get("ratingKey"))] = AddedDate(
+                title=item_title(item),
+                added_at=int(added_at) if added_at else None,
+                locked=any(
+                    field.get("name") == ADDED_AT_FIELD
+                    and str(field.get("locked")).lower() in ("1", "true")
+                    for field in item.get("Field", []) or []
+                ),
+                section_id=str(section_id) if section_id else None,
+            )
+        return found
+
+    def get_server_id(self) -> str:
+        """Return the id that stays the same when the server's address changes."""
+        response = self.session.get(
+            f"{self.base_url}/identity", headers=self._get_headers(), timeout=30
+        )
+        response.raise_for_status()
+        container = response.json().get("MediaContainer", {})
+        return str(container.get("machineIdentifier") or self.base_url)
+
     # --- Update ---
-    def update_added_date(
+    def update_added_dates(
         self,
         section_id: str,
-        item_id: str,
+        item_ids: Iterable[str],
         type_id: str,
         new_date_unix: int,
         *,
         lock: bool = True,
-    ) -> bool:
-        url = f"{self.base_url}/library/sections/{section_id}/all"
-        params = {
-            "type": str(type_id),
-            "id": str(item_id),
-            "addedAt.value": str(new_date_unix),
-        }
-        if lock:
-            params["addedAt.locked"] = "1"
+    ) -> None:
+        """Set one added date on a group of items with a single request."""
+        ids = [require_id(item_id, "Item ID") for item_id in item_ids]
+        if not ids:
+            raise ValueError("At least one item ID is required")
+        if len(ids) > MAX_IDS_PER_WRITE:
+            raise ValueError(f"At most {MAX_IDS_PER_WRITE} items fit in one write")
+        section_id = require_id(section_id, "Section ID")
         response = self.session.put(
-            url, params=params, headers=self._get_headers(), timeout=30
+            f"{self.base_url}/library/sections/{section_id}/all",
+            params={
+                "type": require_id(type_id, "Type ID"),
+                "id": ",".join(ids),
+                f"{ADDED_AT_FIELD}.value": str(int(new_date_unix)),
+                f"{ADDED_AT_FIELD}.locked": "1" if lock else "0",
+            },
+            headers=self._get_headers(),
+            timeout=30,
         )
         response.raise_for_status()
-        return True
 
     # --- Utilities ---
     def thumb_url(self, path: Optional[str]) -> Optional[str]:
