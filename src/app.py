@@ -13,19 +13,23 @@ from zoneinfo import ZoneInfo
 import os
 import sqlite3
 import time
+from contextlib import closing
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import requests
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 from batch_runner import BatchRunner
 from change_log import Batch, ChangeLog, Target, default_data_dir
 from plex_api import MAX_IDS_PER_WRITE, PlexAPI, item_title
+from posters import PosterCache
 from string import Template
 
 # Session state key for the batch this page is working through, on any tab.
 ACTIVE_BATCH_KEY = "active_batch"
 
+POSTER_WIDTH = 110
 SECONDS_PER_MINUTE = 60
 
 st.set_page_config(page_title="Plex Added Date Manager", layout="wide")
@@ -261,6 +265,11 @@ def _cached_fetch(
 @st.cache_data(show_spinner=False, ttl=300)
 def _cached_server_id(base_url: str, token: str) -> str:
     return PlexAPI(base_url=base_url, token=token).get_server_id()
+
+
+@st.cache_resource(show_spinner=False)
+def _poster_cache() -> PosterCache:
+    return PosterCache()
 
 
 PAGE_SIZE_OPTIONS = (20, 50, 100)
@@ -720,6 +729,39 @@ def _render_recent_changes(runner: BatchRunner) -> None:
                 )
 
 
+# --- Posters ---
+# A place on the page that is still waiting for the poster at this Plex path.
+PosterSlot = Tuple[str, DeltaGenerator]
+
+
+def _place_poster(plex: PlexAPI, path: str) -> Optional[PosterSlot]:
+    """Show a poster, or return the slot to fill once it has been downloaded."""
+    if path.startswith(("http://", "https://")):
+        # Not a path on the Plex server, so it must not get the token.
+        st.image(path, width=POSTER_WIDTH)
+        return None
+    image = _poster_cache().get(plex, path)
+    if image:
+        st.image(image, width=POSTER_WIDTH)
+        return None
+    return path, st.empty()
+
+
+def _fill_posters(plex: PlexAPI, waiting: List[PosterSlot]) -> None:
+    """Download missing posters after the page is drawn, so it is usable sooner."""
+    if not waiting:
+        return
+    slots: Dict[str, List[DeltaGenerator]] = {}
+    for path, slot in waiting:
+        slots.setdefault(path, []).append(slot)
+    # A poster is not worth retrying while the page waits.
+    source = PlexAPI(plex.base_url, plex.token, max_retries=0)
+    with closing(_poster_cache().load(source, slots)) as posters:
+        for path, image in posters:
+            for slot in slots[path]:
+                slot.image(image, width=POSTER_WIDTH)
+
+
 def _render_items(
     plex: PlexAPI,
     runner: Optional[BatchRunner],
@@ -736,9 +778,9 @@ def _render_items(
     year: str,
     title_filter: str,
     page_size: int,
-) -> None:
+) -> List[PosterSlot]:
     cols_widths = [0.2, 0.8]
-    poster_w = 110
+    waiting: List[PosterSlot] = []
     selected: Set[str] = st.session_state[select_key]
     items = [item for item in items if item.get("ratingKey")]
     page_keys = [str(item["ratingKey"]) for item in items]
@@ -925,11 +967,10 @@ def _render_items(
                 on_change=_toggle_item,
                 args=(select_key, rating_key, checkbox_key),
             )
-            if show_images:
-                thumb = item.get("thumb")
-                url = plex.thumb_url(thumb)
-                if url:
-                    st.image(url, width=poster_w)
+            if show_images and item.get("thumb"):
+                slot = _place_poster(plex, item["thumb"])
+                if slot:
+                    waiting.append(slot)
         with cols[1]:
             item_year = item.get("year")
             rel = item.get("originallyAvailableAt") or "-"
@@ -980,6 +1021,7 @@ def _render_items(
                 """,
                 unsafe_allow_html=True,
             )
+    return waiting
 
 
 def _library_title(sections: List[dict], section_id: str) -> Optional[str]:
@@ -1070,9 +1112,12 @@ def main() -> None:
     )
     if selected not in libraries:
         selected = "Movies"
-    _render_library_tab(plex, runner, sections, label=selected, **libraries[selected])
+    waiting = _render_library_tab(
+        plex, runner, sections, label=selected, **libraries[selected]
+    )
     if runner:
         _render_recent_changes(runner)
+    _fill_posters(plex, waiting)
 
 
 def _render_library_tab(
@@ -1086,12 +1131,12 @@ def _render_library_tab(
     type_id: str,
     fallback_section_id: str,
     empty_message: str,
-) -> None:
+) -> List[PosterSlot]:
     cfg = _controls(prefix, sections=sections, section_type=section_type)
     section_id = cfg["section_id"] or fallback_section_id
     if not section_id:
         st.info(empty_message)
-        return
+        return []
     _drop_selection_from_other_library(prefix, section_id)
 
     start = (int(cfg["page"]) - 1) * int(cfg["page_size"])
@@ -1120,8 +1165,9 @@ def _render_library_tab(
     _handle_query_nav(prefix, page_key, int(total_pages))
     _nav(prefix, "top", cfg, total_pages, total, page_key)
 
+    waiting: List[PosterSlot] = []
     if items:
-        _render_items(
+        waiting = _render_items(
             plex,
             runner,
             items,
@@ -1141,6 +1187,7 @@ def _render_library_tab(
         st.info(empty_message)
 
     _nav(prefix, "bottom", cfg, total_pages, total, page_key)
+    return waiting
 
 
 if __name__ == "__main__":

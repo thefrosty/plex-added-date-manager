@@ -1,7 +1,7 @@
 import pytest
 import requests
 
-from fake_plex import MOVIE, MOVIES_SECTION
+from fake_plex import MOVIE, MOVIES_SECTION, FakePlex
 from plex_api import MAX_IDS_PER_WRITE, MAX_RETRIES
 
 
@@ -70,3 +70,31 @@ def test_added_dates_include_lock_and_library(server, plex):
     assert found["100"].added_at == server.items["100"]["addedAt"]
     assert found["300"].section_id == "3"
     assert plex.get_added_dates(["999"]) == {}
+
+
+def test_redirect_to_another_host_does_not_get_the_token(server, plex):
+    other = FakePlex()
+    try:
+        server.redirect_to = other.url
+        plex.fetch_items(MOVIES_SECTION, MOVIE)
+        assert [r.token for r in server.requests] == ["test-token"]
+        assert [r.token for r in other.requests] == [None]
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize(
+    "path", ["", "https://example.com/a.jpg", "@example.com/a.jpg"]
+)
+def test_images_are_only_requested_from_the_plex_server(server, plex, path):
+    with pytest.raises(ValueError):
+        plex.get_image(path)
+    assert server.requests == []
+
+
+def test_token_is_sent_in_a_header_and_never_in_an_address(server, plex):
+    path = server.add_poster(100)
+    plex.get_image(path)
+    plex.fetch_items(MOVIES_SECTION, MOVIE)
+    assert {r.token for r in server.requests} == {"test-token"}
+    assert not any("test-token" in str(r.query) for r in server.requests)

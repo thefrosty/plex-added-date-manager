@@ -13,6 +13,7 @@ load_dotenv()
 ADDED_AT_FIELD = "addedAt"
 MAX_IDS_PER_WRITE = 50
 MAX_RETRIES = 3
+TOKEN_HEADER = "X-Plex-Token"
 
 
 @dataclass(frozen=True)
@@ -44,8 +45,26 @@ def item_title(item: dict) -> str:
     return f"{artist} — {title}" if artist else title
 
 
+class PlexSession(Session):
+    """A session that never carries the token to another host on a redirect.
+
+    Requests does this for the Authorization header only.
+    """
+
+    def rebuild_auth(self, prepared_request, response):
+        super().rebuild_auth(prepared_request, response)
+        if self.should_strip_auth(response.request.url, prepared_request.url):
+            prepared_request.headers.pop(TOKEN_HEADER, None)
+
+
 class PlexAPI:
-    def __init__(self, base_url: Optional[str] = None, token: Optional[str] = None):
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        token: Optional[str] = None,
+        *,
+        max_retries: int = MAX_RETRIES,
+    ):
         if base_url is None:
             base_url = os.environ.get("PLEX_BASE_URL")
         if token is None:
@@ -55,10 +74,10 @@ class PlexAPI:
         self.movie_section_id = os.environ.get("PLEX_MOVIE_SECTION_ID", "1")
         self.tv_section_id = os.environ.get("PLEX_TV_SECTION_ID", "2")
         self.music_section_id = os.environ.get("PLEX_MUSIC_SECTION_ID", "")
-        self.session = self._build_session()
+        self.session = self._build_session(max_retries)
 
-    def _build_session(self) -> Session:
-        s = requests.Session()
+    def _build_session(self, max_retries: int) -> Session:
+        s = PlexSession()
         verify_ssl = os.environ.get("PLEX_VERIFY_SSL")
         if verify_ssl == "False":
             # Disable SSL verification (useful for self-signed local certificates)
@@ -70,7 +89,7 @@ class PlexAPI:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
         retry = Retry(
-            total=MAX_RETRIES,
+            total=max_retries,
             backoff_factor=0.5,
             status_forcelist=[429, 500, 502, 503, 504],
             allowed_methods={"GET", "PUT"},
@@ -83,7 +102,7 @@ class PlexAPI:
 
     def _get_headers(self) -> Dict[str, str]:
         return {
-            "X-Plex-Token": self.token,
+            TOKEN_HEADER: self.token,
             "Accept": "application/json",
         }
 
@@ -218,16 +237,16 @@ class PlexAPI:
         )
         response.raise_for_status()
 
-    # --- Utilities ---
-    def thumb_url(self, path: Optional[str]) -> Optional[str]:
-        if not path:
-            return None
-        # Some thumbs are already absolute; if so, return as-is
-        if path.startswith("http://") or path.startswith("https://"):
-            # Ensure token
-            joiner = "&" if "?" in path else "?"
-            return f"{path}{joiner}X-Plex-Token={self.token}"
-        return f"{self.base_url}{path}?X-Plex-Token={self.token}"
+    # --- Images ---
+    def get_image(self, path: str) -> bytes:
+        """Return an image stored on the Plex server."""
+        if not path.startswith("/"):
+            raise ValueError(f"Not a path on the Plex server: {path!r}")
+        response = self.session.get(
+            f"{self.base_url}{path}", headers=self._get_headers(), timeout=10
+        )
+        response.raise_for_status()
+        return response.content
 
     # --- Sections ---
     def get_sections(self) -> List[dict]:

@@ -34,6 +34,7 @@ def env(server, tmp_path, monkeypatch):
     }.items():
         monkeypatch.setenv(name, value)
     st.cache_data.clear()
+    st.cache_resource.clear()
 
 
 @pytest.fixture
