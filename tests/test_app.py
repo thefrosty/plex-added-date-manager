@@ -3,6 +3,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from change_log import ChangeLog, Target
@@ -280,3 +281,80 @@ def test_page_works_when_posters_fail(server, env):
     app = open_app()
     assert not app.error
     assert "/media/" not in sent_to_browser(app)
+
+
+def page_label(app):
+    (label,) = {m.value for m in app.markdown if m.value.startswith("Page ")}
+    return label
+
+
+def test_filter_or_library_change_returns_to_the_first_page(server, app):
+    for key in range(100, 125):
+        server.items[str(key)]["year"] = 2005
+    click(app, "movie_top_next")
+    click(app, "movie_top_next")
+    assert page_label(app) == "Page 3 of 3 - Total 55"
+    app.text_input(key="movie_year_filter").input("2005").run()
+    assert page_label(app) == "Page 1 of 2 - Total 25"
+    click(app, "movie_top_next")
+    app.text_input(key="movie_year_filter").input("").run()
+    assert page_label(app) == "Page 1 of 3 - Total 55"
+    click(app, "movie_top_next")
+    app.selectbox(key="movie_page_size").select(50).run()
+    assert page_label(app) == "Page 1 of 2 - Total 55"
+    click(app, "movie_top_next")
+    app.selectbox(key="movie_section_label").select("4K Movies (#3)").run()
+    assert page_label(app) == "Page 1 of 1 - Total 30"
+    assert len(ticked(app)) == 0 and has_button(app, "movie_select_page")
+
+
+def test_page_that_no_longer_exists_shows_the_last_one(server, app):
+    click(app, "movie_top_next")
+    click(app, "movie_top_next")
+    for key in range(115, 155):
+        del server.items[str(key)]
+    st.cache_data.clear()
+    app.run()
+    assert not app.exception
+    assert page_label(app) == "Page 1 of 1 - Total 15"
+    assert has_button(app, "movie_select_page")
+
+
+def test_go_to_page_follows_the_page_and_keeps_what_was_typed(app):
+    def shown():
+        return [
+            app.number_input(key=f"movie_{p}_goto").value for p in ("top", "bottom")
+        ]
+
+    click(app, "movie_top_next")
+    assert shown() == [2, 2]
+    app.number_input(key="movie_bottom_goto").set_value(3).run()
+    assert page_label(app).startswith("Page 2 ") and shown() == [2, 3]
+    click(app, "movie_bottom_go")
+    assert page_label(app).startswith("Page 3 ") and shown() == [3, 3]
+
+
+def test_failed_fetch_keeps_the_page(server, app):
+    click(app, "movie_top_next")
+    server.failures["GET"] = 500
+    st.cache_data.clear()
+    app.run()
+    assert app.error and not app.exception
+    server.failures.clear()
+    app.run()
+    assert page_label(app).startswith("Page 2 ")
+
+
+def test_titles_are_shown_as_text(server, env):
+    server.items["154"]["title"] = "<i>Harry</i> & <img src=x>"
+    app = open_app()
+    (row,) = [m.value for m in app.markdown if "Harry" in m.value]
+    assert "&lt;i&gt;Harry&lt;/i&gt; &amp; &lt;img src=x&gt;" in row
+    app.date_input(key="movie_date_154").set_value(BATCH_DAY).run()
+    assert app.toast[0].value == r"Saved \<i\>Harry\</i\> & \<img src=x\>"
+
+
+def test_added_time_is_readable(server, app):
+    added = datetime.datetime.fromtimestamp(server.items["154"]["addedAt"], tz=ZONE)
+    (chips,) = [m.value for m in app.markdown if "ID: 154" in m.value]
+    assert added.strftime("Added On: %Y-%m-%d %H:%M %Z") in chips

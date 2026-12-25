@@ -5,12 +5,14 @@ Highlights
 - Lightweight per-page title filter
 - Selection persists across pages, with batch updates and rate limiting
 - Every write is logged first, so it can resume or be undone
-- URL query params for pager navigation
 """
 
 import datetime
+import html
+import math
 from zoneinfo import ZoneInfo
 import os
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -24,7 +26,6 @@ from batch_runner import BatchRunner
 from change_log import Batch, ChangeLog, Target, default_data_dir
 from plex_api import MAX_IDS_PER_WRITE, PlexAPI, item_title
 from posters import PosterCache
-from string import Template
 
 # Session state key for the batch this page is working through, on any tab.
 ACTIVE_BATCH_KEY = "active_batch"
@@ -35,10 +36,6 @@ SECONDS_PER_MINUTE = 60
 st.set_page_config(page_title="Plex Added Date Manager", layout="wide")
 
 
-def _embed_html(html: str, *, height: int = 0, width: str = "content") -> None:
-    st.iframe(html, width=width, height=height)
-
-
 # Lightweight styling
 st.markdown(
     """
@@ -47,7 +44,6 @@ st.markdown(
     .title-row h3 { margin-bottom: 2px; }
     .subtle { color:#6b7280; }
     .chip { display:inline-block; background:#eef2ff; color:#3730a3; padding:2px 8px; border-radius:12px; font-size:0.75rem; margin-right:6px; }
-    /* Leave room for fixed mini-pager at top */
     .block-container { padding-top: 3.0rem; }
     </style>
     """,
@@ -55,193 +51,42 @@ st.markdown(
 )
 
 
-def _safe_rerun() -> None:
-    try:
-        if hasattr(st, "rerun"):
-            st.rerun()
-            return
-        if hasattr(st, "experimental_rerun"):
-            st.experimental_rerun()
-            return
-    except Exception:
-        pass
-
-
 def _nav(
     prefix: str,
     position: str,
-    cfg: Dict,
+    page: int,
     total_pages: int,
     total: int,
     page_state_key: str,
 ) -> None:
+    def _open_page(number: int) -> None:
+        st.session_state[page_state_key] = number
+        st.rerun()
+
+    # Follow the page when it changes, and otherwise keep what was typed.
+    goto_key = f"{prefix}_{position}_goto"
+    shown_key = f"{goto_key}_shown_page"
+    typed = st.session_state.get(goto_key)
+    if st.session_state.get(shown_key) != page or typed is None or typed > total_pages:
+        st.session_state[goto_key] = page
+        st.session_state[shown_key] = page
+
     nav_l, nav_c, nav_r = st.columns([1, 2, 2])
     with nav_l:
-        if st.button(
-            "< Prev", key=f"{prefix}_{position}_prev", disabled=cfg["page"] <= 1
-        ):
-            st.session_state[page_state_key] = max(1, int(cfg["page"]) - 1)
-            _safe_rerun()
+        if st.button("< Prev", key=f"{prefix}_{position}_prev", disabled=page <= 1):
+            _open_page(page - 1)
     with nav_c:
-        st.write(f"Page {cfg['page']} of {total_pages} - Total {total}")
+        st.write(f"Page {page} of {total_pages} - Total {total}")
     with nav_r:
         goto = st.number_input(
-            "Go to page",
-            min_value=1,
-            max_value=max(1, int(total_pages)),
-            value=int(min(max(1, int(cfg["page"])), max(1, int(total_pages)))),
-            step=1,
-            key=f"{prefix}_{position}_goto",
+            "Go to page", min_value=1, max_value=total_pages, step=1, key=goto_key
         )
         if st.button("Go", key=f"{prefix}_{position}_go"):
-            st.session_state[page_state_key] = int(goto)
-            _safe_rerun()
+            _open_page(int(goto))
         if st.button(
-            "Next >",
-            key=f"{prefix}_{position}_next",
-            disabled=int(cfg["page"]) >= int(total_pages),
+            "Next >", key=f"{prefix}_{position}_next", disabled=page >= total_pages
         ):
-            st.session_state[page_state_key] = min(
-                int(total_pages), int(cfg["page"]) + 1
-            )
-            _safe_rerun()
-
-
-def _qp_get() -> Dict[str, List[str]]:
-    try:
-        return dict(st.query_params)
-    except Exception:
-        try:
-            return st.experimental_get_query_params()  # type: ignore[attr-defined]
-        except Exception:
-            return {}
-
-
-def _qp_set(params: Dict[str, str]) -> None:
-    try:
-        st.query_params.clear()
-        for k, v in params.items():
-            st.query_params[k] = v
-    except Exception:
-        try:
-            st.experimental_set_query_params(**params)  # type: ignore[attr-defined]
-        except Exception:
-            pass
-
-
-def _handle_query_nav(prefix: str, page_state_key: str, total_pages: int) -> None:
-    q = _qp_get()
-    nav_key = f"{prefix}_nav"
-    goto_key = f"{prefix}_goto"
-    changed = False
-    if nav_key in q:
-        val = (q.get(nav_key) or [""])[0]
-        page = int(st.session_state[page_state_key])
-        if val == "prev" and page > 1:
-            st.session_state[page_state_key] = page - 1
-            changed = True
-        elif val == "next" and page < int(total_pages):
-            st.session_state[page_state_key] = page + 1
-            changed = True
-    if goto_key in q:
-        try:
-            page = int((q.get(goto_key) or [""])[0])
-            page = max(1, min(int(total_pages), page))
-            st.session_state[page_state_key] = page
-            changed = True
-        except Exception:
-            pass
-    if changed:
-        for k in [nav_key, goto_key]:
-            if k in q:
-                del q[k]
-        _qp_set({k: (v[0] if isinstance(v, list) else v) for k, v in q.items()})
-        _safe_rerun()
-
-
-def _inject_fixed_pager(
-    prefix: str, tab_label: str, page: int, total_pages: int
-) -> None:
-    nav_h = 48
-    font_px = 13
-    muted_px = 12
-    pad_v = 6
-    tpl = Template("""
-        <style>
-          #fixed-pager-$prefix {
-            position: fixed; top: 0; left: 0; right: 0; height: ${nav_h}px;
-            background: rgba(255,255,255,0.9); backdrop-filter: blur(4px);
-            border-bottom: 1px solid #e5e7eb; z-index: 1000;
-            display: flex; align-items: center; gap: 8px; padding: ${pad_v}px 12px; font-family: ui-sans-serif, system-ui; font-size: ${font_px}px;
-          }
-          #fixed-pager-$prefix input { width: 70px; }
-          #fixed-pager-$prefix .spacer { flex: 1; }
-          #fixed-pager-$prefix .muted { color:#6b7280; font-size: ${muted_px}px; }
-          @media (max-width: 640px) { #fixed-pager-$prefix { font-size: ${muted_px}px; } }
-        </style>
-        <div id="fixed-pager-$prefix" style="display:none">
-          <button class="prev" title="Prev">&lt; Prev</button>
-          <span class="muted">$tab</span>
-          <span>Page $page / $total</span>
-          <span class="spacer"></span>
-          <label>Go to</label>
-          <input class="goto" type="number" min="1" max="$max" value="$page"/>
-          <button class="go">Go</button>
-          <button class="next" title="Next">Next &gt;</button>
-        </div>
-        <script>
-          (function(){
-            const tabLabel = "$tab";
-            const prefix = "$prefix";
-            const root = document.getElementById('fixed-pager-'+prefix);
-            function activeTab(){
-              const t = parent.document.querySelector('button[role="radio"][aria-selected="true"]');
-              return t ? t.innerText.trim() : '';
-            }
-            function showIfActive(){
-              const tabs = parent.document.querySelectorAll('button[role="radio"]');
-              if (!tabs.length) { root.style.display = 'flex'; return; }
-              root.style.display = (activeTab()===tabLabel)?'flex':'none';
-            }
-            function setParam(k,v){
-              try {
-                const url = new URL(parent.location);
-                url.searchParams.set(k,v);
-                parent.location.replace(url.toString());
-              } catch(e){}
-            }
-            root.querySelector('.prev').addEventListener('click', ()=> setParam(prefix+'_nav','prev'));
-            root.querySelector('.next').addEventListener('click', ()=> setParam(prefix+'_nav','next'));
-            root.querySelector('.go').addEventListener('click', ()=> { const v = root.querySelector('.goto').value; if(v) setParam(prefix+'_goto', v); });
-            window.addEventListener('keydown', (e)=>{
-              if (parent.document.querySelector('button[role="radio"]') && activeTab()!==tabLabel) return;
-              if (e.key==='ArrowLeft') setParam(prefix+'_nav','prev');
-              if (e.key==='ArrowRight') setParam(prefix+'_nav','next');
-              if (e.key==='Enter') {
-                const el = root.querySelector('.goto');
-                if (document.activeElement === el) { const v = el.value; if(v) setParam(prefix+'_goto', v); }
-              }
-            });
-            setInterval(showIfActive, 400);
-            showIfActive();
-          })();
-        </script>
-        """)
-    html = tpl.safe_substitute(
-        prefix=str(prefix),
-        tab=str(tab_label),
-        page=str(page),
-        total=str(total_pages),
-        max=str(max(1, int(total_pages))),
-        nav_h=str(nav_h),
-        font_px=str(font_px),
-        muted_px=str(muted_px),
-        pad_v=str(pad_v),
-    )
-    try:
-        _embed_html(html, height=nav_h, width="stretch")
-    except Exception:
-        pass
+            _open_page(page + 1)
 
 
 @st.cache_data(show_spinner=False, ttl=30)
@@ -365,6 +210,10 @@ def _init_state() -> None:
         st.session_state.setdefault(k, v)
 
 
+def _open_first_page(page_key: str) -> None:
+    st.session_state[page_key] = 1
+
+
 def _controls(prefix: str, *, sections: List[dict], section_type: str) -> Dict:
     section_key = f"{prefix}_section"
     page_key = f"{prefix}_page"
@@ -373,6 +222,8 @@ def _controls(prefix: str, *, sections: List[dict], section_type: str) -> Dict:
     year_key = f"{prefix}_year_filter"
     title_key = f"{prefix}_title_filter"
     lock_key = f"{prefix}_lock_added"
+    # These change which items are on each page, so start again from the first.
+    restart = {"on_change": _open_first_page, "args": (page_key,)}
 
     # Section dropdown (filtered by library type: movie, show, artist, ...)
     typed = [s for s in sections if s.get("type") == section_type]
@@ -391,13 +242,17 @@ def _controls(prefix: str, *, sections: List[dict], section_type: str) -> Dict:
             except Exception:
                 idx = 0
             chosen = st.selectbox(
-                "Section", options=labels, index=idx, key=f"{prefix}_section_label"
+                "Section",
+                options=labels,
+                index=idx,
+                key=f"{prefix}_section_label",
+                **restart,
             )
             st.session_state[section_key] = label_to_key[chosen]
         else:
-            st.text_input("Section ID", key=section_key)
+            st.text_input("Section ID", key=section_key, **restart)
     with r1c2:
-        st.selectbox("Page Size", list(PAGE_SIZE_OPTIONS), key=page_size_key)
+        st.selectbox("Page Size", list(PAGE_SIZE_OPTIONS), key=page_size_key, **restart)
     with r1c3:
         st.selectbox(
             "Sort",
@@ -410,9 +265,10 @@ def _controls(prefix: str, *, sections: List[dict], section_type: str) -> Dict:
                 "year:asc",
             ],
             key=sort_key,
+            **restart,
         )
     with r1c4:
-        st.text_input("Year", key=year_key, placeholder="e.g. 2021")
+        st.text_input("Year", key=year_key, placeholder="e.g. 2021", **restart)
     with r1c5:
         st.text_input("Title contains", key=title_key)
     with r1c6:
@@ -458,6 +314,11 @@ def _matches_title(item: dict, title_filter: str) -> bool:
 
 def _count_items(count: int) -> str:
     return f"{count} item" if count == 1 else f"{count} items"
+
+
+def _plain(text: str) -> str:
+    """Escape text for messages, which Streamlit reads as Markdown."""
+    return re.sub(r"([\\`*_\[\]$<>~#])", r"\\\1", text)
 
 
 def _describe_error(error: Exception) -> str:
@@ -613,12 +474,12 @@ def _save_row_date(
             runner.log.close(batch_id)
             _cached_fetch.clear()
     except (requests.RequestException, sqlite3.Error, ValueError) as e:
-        st.error(f"Failed to save {title}: {_describe_error(e)}")
+        st.error(f"Failed to save {_plain(title)}: {_describe_error(e)}")
         return
     if batch.written:
-        st.toast(f"Saved {title}")
+        st.toast(f"Saved {_plain(title)}")
     else:
-        st.error(f"{title} was not changed: {_skip_summary(runner, batch_id)}.")
+        st.error(f"{_plain(title)} was not changed: {_skip_summary(runner, batch_id)}.")
 
 
 def _run_active_batch(runner: BatchRunner) -> None:
@@ -926,7 +787,7 @@ def _render_items(
         if runner and selected and st.session_state.get(confirm_key):
             lock_text = "lock" if lock_added else "unlock"
             st.warning(
-                f"Set {_count_items(len(selected))} in {library} to {batch_date} "
+                f"Set {_count_items(len(selected))} in {_plain(library)} to {batch_date} "
                 f"and {lock_text} the date?"
             )
             new_unix = _to_unix(batch_date)
@@ -977,7 +838,7 @@ def _render_items(
             name = item_title(item)
             display = f"{name} ({item_year})" if item_year else name
             st.markdown(
-                f"<div class='title-row'><h3>{display}</h3></div>",
+                f"<div class='title-row'><h3>{html.escape(display)}</h3></div>",
                 unsafe_allow_html=True,
             )
 
@@ -1008,14 +869,14 @@ def _render_items(
                 added_on = datetime.datetime.fromtimestamp(
                     int(added_at), tz=app_timezone()
                 )
-                added_on_label = added_on.strftime("%Y-%m-%d %HH:%M %Z")
+                added_on_label = added_on.strftime("%Y-%m-%d %H:%M %Z")
             else:
                 added_on_label = "-"
 
             # Secondary info chips
             st.markdown(
                 f"""
-                <span class='chip'>Release: {rel}</span>
+                <span class='chip'>Release: {html.escape(str(rel))}</span>
                 <span class='chip'>ID: {rating_key}</span>
                 <span class='chip'>Added On: {added_on_label}</span>
                 """,
@@ -1044,13 +905,6 @@ def main() -> None:
                     or k.startswith("music_")
                 ):
                     st.session_state.pop(k, None)
-            try:
-                st.query_params.clear()
-            except Exception:
-                try:
-                    st.experimental_set_query_params()  # type: ignore[attr-defined]
-                except Exception:
-                    pass
             st.rerun()
     _init_state()
 
@@ -1139,31 +993,39 @@ def _render_library_tab(
         return []
     _drop_selection_from_other_library(prefix, section_id)
 
-    start = (int(cfg["page"]) - 1) * int(cfg["page_size"])
-    try:
-        items, total = _cached_fetch(
+    page = int(cfg["page"])
+    page_key = f"{prefix}_page"
+    page_size = int(cfg["page_size"])
+
+    def _fetch_page(number: int) -> Tuple[List[dict], int]:
+        return _cached_fetch(
             plex.base_url,
             plex.token,
             section_id,
             type_id,
-            start,
-            int(cfg["page_size"]),
+            (number - 1) * page_size,
+            page_size,
             cfg["sort"],
             cfg["year"] or "",
         )
+
+    try:
+        items, total = _fetch_page(page)
+        total_pages = max(1, math.ceil(total / page_size))
+        if page > total_pages:
+            # The library got shorter since this page was opened.
+            page = total_pages
+            st.session_state[page_key] = page
+            items, total = _fetch_page(page)
     except Exception as e:
         st.error(f"Failed to fetch items for section {section_id}: {e}")
-        items, total = [], 0
+        return []
 
     title_filter = (cfg["title"] or "").strip().lower()
     if title_filter:
         items = [i for i in items if _matches_title(i, title_filter)]
 
-    total_pages = max(1, (total + int(cfg["page_size"]) - 1) // int(cfg["page_size"]))
-    page_key = f"{prefix}_page"
-    _inject_fixed_pager(prefix, label, int(cfg["page"]), int(total_pages))
-    _handle_query_nav(prefix, page_key, int(total_pages))
-    _nav(prefix, "top", cfg, total_pages, total, page_key)
+    _nav(prefix, "top", page, total_pages, total, page_key)
 
     waiting: List[PosterSlot] = []
     if items:
@@ -1181,12 +1043,12 @@ def _render_library_tab(
             sort=cfg["sort"],
             year=cfg["year"] or "",
             title_filter=title_filter,
-            page_size=int(cfg["page_size"]),
+            page_size=page_size,
         )
     else:
         st.info(empty_message)
 
-    _nav(prefix, "bottom", cfg, total_pages, total, page_key)
+    _nav(prefix, "bottom", page, total_pages, total, page_key)
     return waiting
 
 

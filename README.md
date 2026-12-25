@@ -128,11 +128,23 @@ sign in to them again.
 ## Tests
 
 ```bash
-pip install -r requirements.txt pytest
+pip install -r requirements-dev.txt
 python -m pytest
 ```
 
 The tests run against a small fake Plex server. They never contact a real one.
+
+## Dependencies
+
+List packages in `requirements.in`, or in `requirements-dev.in` for tools that only tests and CI need. The `.txt` files
+are locked versions built from them with [pip-tools](https://pip-tools.readthedocs.io/) on Python 3.14:
+
+```bash
+pip-compile --allow-unsafe --generate-hashes --strip-extras --output-file=requirements.txt requirements.in
+pip-compile --allow-unsafe --generate-hashes --strip-extras --constraint=requirements.txt --output-file=requirements-dev.txt requirements-dev.in
+```
+
+Dependabot opens a pull request each week when updates are available.
 
 ## License
 

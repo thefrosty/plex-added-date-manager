@@ -1,0 +1,16 @@
+version: 2
+updates:
+
+# Updates requirements.in, requirements-dev.in, and the locked .txt files built from them.
+- package-ecosystem: "pip"
+  directory: "/"
+  schedule:
+    interval: "weekly"
+  groups:
+    python:
+      patterns: ["*"]
+
+- package-ecosystem: "github-actions"
+  directory: "/"
+  schedule:
+    interval: "weekly"

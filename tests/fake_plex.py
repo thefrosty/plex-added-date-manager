@@ -140,6 +140,8 @@ class FakePlex:
                     if "addedAt.locked" in query:
                         item["locked"] = query["addedAt.locked"] == "1"
                 return 200, {}
+            if "year" in query:
+                matches = [i for i in matches if str(i.get("year")) == query["year"]]
             matches.sort(key=lambda i: (i["addedAt"], i["ratingKey"]), reverse=True)
             start = int(query["X-Plex-Container-Start"])
             size = int(query["X-Plex-Container-Size"])
