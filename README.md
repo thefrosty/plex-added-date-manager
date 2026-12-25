@@ -24,7 +24,14 @@ services:
       - PLEX_TIMEZONE=America/Los_Angeles
     ports:
       - 8501:8501
+    volumes:
+      - plex-added-date-manager:/app/data
+
+volumes:
+  plex-added-date-manager:
 ```
+
+The volume holds the change log that makes Undo work. Without it, the log is lost when the container is replaced.
 
 ## Setup Instructions (local)
 
@@ -56,6 +63,9 @@ section menu for the other libraries of that type.
 `PLEX_TIMEZONE` is an IANA timezone name, such as `America/Los_Angeles`. Added dates are shown and saved in that zone.
 It defaults to `UTC`.
 
+`PLEX_DATA_DIR` is the folder for the change log. It defaults to `data` in the app folder, which is `/app/data` in the
+container. If the app cannot write there, dates are read-only.
+
 Stop the app with Ctrl+C, then:
 
 ```bash
@@ -68,8 +78,36 @@ Movies, TV Series, and Music each load one page at a time. Page size is 20, 50, 
 year, and filter by year. "Title contains" narrows the items on the current page. The Music tab lists albums in an
 artist library.
 
-Select items across pages and apply one added date to the whole selection. "Lock added date" tells Plex to keep that
-field. Turn images off when a page feels heavy.
+Select items across pages and apply one added date to the whole selection. "Select page" and "Clear page" act on the
+items you can see. "Select results" selects everything that matches the filters, on every page. Changing the library
+clears the selection. A batch is written only after you confirm the number of items, the date, and the lock.
+
+"Lock added date" tells Plex to keep that field. When it is off, saving a date also unlocks the field.
+
+Changing the date on a single item saves right away and keeps its time of day. A batch sets every item to midnight in
+`PLEX_TIMEZONE`.
+
+Turn images off when a page feels heavy.
+
+## Undo and interrupted batches
+
+The app saves each item's date, time, and lock before it changes them. "Recent changes" at the bottom of the page lists
+the latest edits, and Undo puts the old values back. Items whose date changed again after the edit are left alone.
+
+A batch keeps going if you use other controls while it runs, and Stop pauses it. If the tab closes, the token is
+refused, or Plex stops answering, the page offers to resume the batch or end it where it is.
+
+Undo covers changes made with this app. Before a large batch, also check that Plex has a
+[recent database backup](https://support.plex.tv/articles/202485658-restore-a-database-backed-up-via-scheduled-tasks/).
+
+## Tests
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest
+```
+
+The tests run against a small fake Plex server. They never contact a real one.
 
 ## License
 

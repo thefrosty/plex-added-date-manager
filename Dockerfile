@@ -19,6 +19,7 @@ COPY src ./src
 COPY .streamlit ./.streamlit
 
 RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin appuser \
+    && mkdir -p /app/data \
     && chown -R appuser:appuser /app
 USER appuser
 
